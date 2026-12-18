@@ -45,6 +45,9 @@ summary{color:var(--mut);cursor:pointer;font-size:14px}
 .done-row{display:flex;align-items:center;gap:6px;margin-top:8px;font-size:14px;color:var(--mut)}
 .done-row input{width:auto}
 .foot{font-size:12px;color:var(--mut);margin-top:22px;text-align:center}
+.prod{margin-top:2px}
+.prods{font-weight:400;margin-top:8px;font-size:15px}
+.prods .muted{margin-bottom:2px}
 </style>
 </head>
 <body>
@@ -121,10 +124,17 @@ let stops = [];
 
 function setStatus(msg, err = false) { const s = $('#status'); s.textContent = msg; s.className = 'status' + (err ? ' err' : ''); }
 
+function productList(list) {
+  const m = new Map();
+  list.forEach(s => { const k = (s.product || '').trim(); if (k) m.set(k, (m.get(k) || 0) + 1); });
+  if (!m.size) return '';
+  return `<div class="prods"><div class="muted">Productos a recoger:</div>${[...m].map(([k, n]) => `<div>📦 ${n} × ${esc(k)}</div>`).join('')}</div>`;
+}
+
 function updateSummary() {
   if (!stops.length) { $('#summary').innerHTML = ''; return; }
   const total = stops.reduce((a, s) => a + (+s.amount || 0), 0);
-  $('#summary').innerHTML = `<div class="summary">${stops.length} pedidos · Total a cobrar ${money(total)}</div>`;
+  $('#summary').innerHTML = `<div class="summary">${stops.length} pedidos · Total a cobrar ${money(total)}${productList(stops)}</div>`;
 }
 
 function renderPreview() {
@@ -132,7 +142,7 @@ function renderPreview() {
     <div class="card ${s.error ? 'err' : ''}">
       <div class="row"><b>${esc(s.name || '(sin nombre)')}</b>
         <span class="money">$<input type="number" inputmode="decimal" data-i="${i}" data-f="amount" value="${esc(s.amount)}"></span></div>
-      <div class="muted">${esc(s.product)}</div>
+      ${s.product ? `<div class="prod">📦 ${esc(s.product)}</div>` : ''}
       <input type="text" class="addr" data-i="${i}" data-f="address" value="${esc(s.address)}">
       ${s.error ? `<div class="msg">${esc(s.error)}</div>` : ''}
     </div>`).join('');
@@ -256,8 +266,8 @@ function renderResult(origin, ordered, legs) {
         <div class="num">${i + 1}</div>
         <div>
           <div class="row"><b>${esc(s.name || '(sin nombre)')}</b><span class="money">${money(s.amount)}</span></div>
-          <div class="muted">${esc(s.product)}</div>
-          <div>${esc(s.address)}</div>
+          ${s.product ? `<div class="prod">📦 ${esc(s.product)}</div>` : ''}
+          <div class="muted">${esc(s.address)}</div>
           ${s.approx ? `<div class="warn">⚠️ Ubicación aproximada (el mapa la encontró a nivel de calle o colonia). Confirma la dirección al llegar.</div>` : ''}
           <div class="eta">Llegada ~ ${timeFmt(eta)} · ${dur(leg.sec)} · ${(leg.m / 1000).toFixed(1)} km desde la parada anterior</div>
           <a class="btn small" target="_blank" rel="noopener" href="${gmapsUrl(null, [s])}">Google Maps</a><a class="btn small sec" href="https://maps.apple.com/?daddr=${encodeURIComponent(fullAddr(s))}&dirflg=d">Apple Maps</a>
@@ -269,7 +279,7 @@ function renderResult(origin, ordered, legs) {
   const links = routeLinks(origin, ordered).map((l, idx, arr) =>
     `<a class="btn" target="_blank" rel="noopener" href="${l.url}">🗺️ Abrir ruta en Google Maps${arr.length > 1 ? ` (paradas ${l.from}–${l.to})` : ''}</a>`).join('');
   $('#result').innerHTML = `
-    <div class="summary">${ordered.length} paradas · ${dur(totalSec)} manejando · ${(totalM / 1000).toFixed(1)} km<br>Terminas ~ ${timeFmt(t - service)} · Cobro total ${money(cobro)}</div>
+    <div class="summary">${ordered.length} paradas · ${dur(totalSec)} manejando · ${(totalM / 1000).toFixed(1)} km<br>Terminas ~ ${timeFmt(t - service)} · Cobro total ${money(cobro)}${productList(ordered)}</div>
     ${links}${cards}`;
   $('#result').scrollIntoView({ behavior: 'smooth' });
 }
