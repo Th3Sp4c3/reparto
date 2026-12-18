@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Reparto">
+<title>Ruta de reparto</title>
+<style>
+:root{--bg:#f5f5f7;--card:#fff;--tx:#1c1c1e;--mut:#6b6b70;--ac:#0a84ff;--ok:#30a46c;--er:#e5484d;--warn:#b7791f;--bd:#e3e3e8}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--tx:#f2f2f7;--mut:#9a9aa0;--bd:#2c2c2e;--warn:#e0b050}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.4 -apple-system,system-ui,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px max(28px,env(safe-area-inset-bottom))}
+main{max-width:560px;margin:0 auto}
+h1{font-size:22px;margin:4px 0 14px}
+textarea,input{font:inherit;color:inherit;background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px;width:100%}
+textarea{min-height:160px;resize:vertical}
+label{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
+.btn{display:block;width:100%;text-align:center;background:var(--ac);color:#fff;border:0;border-radius:12px;padding:14px;font:600 16px -apple-system,system-ui,sans-serif;text-decoration:none;margin-top:10px;cursor:pointer}
+.btn.sec{background:transparent;color:var(--ac);border:1px solid var(--ac)}
+.btn.small{display:inline-block;width:auto;padding:8px 14px;font-size:14px;margin:8px 8px 0 0}
+.btn:disabled{opacity:.5}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:12px;margin-top:10px}
+.card.err{border-color:var(--er)}
+.card.done{opacity:.45}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.row b{font-size:17px}
+.muted{color:var(--mut);font-size:14px}
+.money{font-weight:700;white-space:nowrap}
+.money input{width:90px;display:inline-block;padding:6px 8px;text-align:right}
+.addr{margin-top:8px}
+.msg{color:var(--er);font-size:14px;margin-top:6px}
+.warn{color:var(--warn);font-size:14px;margin-top:6px}
+.status{margin-top:12px;font-size:14px;color:var(--mut);min-height:20px}
+.status.err{color:var(--er)}
+.summary{margin-top:14px;padding:12px;border-radius:14px;background:var(--card);border:1px solid var(--bd);font-weight:600}
+.num{flex:none;width:30px;height:30px;border-radius:50%;background:var(--ac);color:#fff;display:grid;place-items:center;font-weight:700;font-size:15px}
+.stop{display:flex;gap:12px}
+.stop>div:last-child{flex:1;min-width:0}
+.eta{color:var(--ok);font-weight:600;font-size:14px}
+details{margin-top:18px}
+summary{color:var(--mut);cursor:pointer;font-size:14px}
+.hint{font-size:13px;color:var(--mut);margin-top:6px}
+.done-row{display:flex;align-items:center;gap:6px;margin-top:8px;font-size:14px;color:var(--mut)}
+.done-row input{width:auto}
+</style>
+</head>
+<body>
+<main>
+  <h1>🛵 Ruta de reparto</h1>
+
+  <label for="msgs">Pega aquí los mensajes de WhatsApp</label>
+  <textarea id="msgs" placeholder="Pastelita
+Iplay Max 2.5K - Kiwi Dragón Berry
+Calle Villa Barcelona #444A. Prov las villas
+$170"></textarea>
+  <button class="btn" id="btnRead">Leer pedidos</button>
+
+  <div id="preview"></div>
+  <div id="summary"></div>
+  <button class="btn" id="btnCalc" hidden>📍 Calcular ruta desde mi ubicación</button>
+  <div class="status" id="status"></div>
+
+  <div id="result"></div>
+
+  <details id="settings">
+    <summary>⚙️ Ajustes</summary>
+    <label for="key">API key de Google Maps</label>
+    <input id="key" type="password" autocomplete="off" placeholder="AIza...">
+    <label for="city">Ciudad / zona (se agrega a cada dirección)</label>
+    <input id="city" type="text">
+    <label for="service">Minutos que te tomas en cada entrega</label>
+    <input id="service" type="number" inputmode="numeric" min="0">
+    <p class="hint">La key se guarda solo en este teléfono. Debe tener habilitadas: Maps JavaScript API, Geocoding API y Routes API.</p>
+  </details>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const store = {
+  get: (k, d = '') => { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} }
+};
+const money = n => new Intl.NumberFormat('es-MX', {style:'currency', currency:'MXN', maximumFractionDigits:0}).format(n || 0);
+const timeFmt = t => new Date(t).toLocaleTimeString('es-MX', {hour:'2-digit', minute:'2-digit'});
+const dur = sec => { const m = Math.round(sec / 60); return m >= 60 ? `${Math.floor(m/60)} h ${m%60} min` : `${m} min`; };
+
+// PARSER-START
+const COBRO = /^(?:cobro:?\s*)?\$\s*([\d.,]+)/i;
+const WA_PREFIX = /^\[?\d{1,2}\/\d{1,2}\/\d{2,4},?\s+\d{1,2}:\d{2}(:\d{2})?(\s?[ap]\.?\s?m\.?)?\]?\s*-?\s*[^:]{1,40}:\s*/i;
+function parseMessages(text) {
+  const lines = text.replace(/[\u200e\u200f\u202a-\u202e]/g, '').split(/\r?\n/)
+    .map(l => l.trim().replace(WA_PREFIX, '').trim())
+    .filter(Boolean);
+  const stops = [];
+  let buf = [];
+  const build = (b, amount) => {
+    let name = '', product = '', address = '';
+    if (b.length >= 3) { name = b[0]; address = b[b.length - 1]; product = b.slice(1, -1).join(' · '); }
+    else if (b.length === 2) { name = b[0]; address = b[1]; }
+    else if (b.length === 1) { address = b[0]; }
+    return { name, product, address, amount };
+  };
+  for (const l of lines) {
+    const m = l.match(COBRO);
+    if (m) { stops.push(build(buf, parseFloat(m[1].replace(/,/g, '')) || 0)); buf = []; }
+    else buf.push(l);
+  }
+  if (buf.length) stops.push(build(buf, 0));
+  return stops;
+}
+// PARSER-END
+
+let stops = [];
+
+function setStatus(msg, err = false) { const s = $('#status'); s.textContent = msg; s.className = 'status' + (err ? ' err' : ''); }
+
+function updateSummary() {
+  if (!stops.length) { $('#summary').innerHTML = ''; return; }
+  const total = stops.reduce((a, s) => a + (+s.amount || 0), 0);
+  $('#summary').innerHTML = `<div class="summary">${stops.length} pedidos · Total a cobrar ${money(total)}</div>`;
+}
+
+function renderPreview() {
+  $('#preview').innerHTML = stops.map((s, i) => `
+    <div class="card ${s.error ? 'err' : ''}">
+      <div class="row"><b>${esc(s.name || '(sin nombre)')}</b>
+        <span class="money">$<input type="number" inputmode="decimal" data-i="${i}" data-f="amount" value="${esc(s.amount)}"></span></div>
+      <div class="muted">${esc(s.product)}</div>
+      <input type="text" class="addr" data-i="${i}" data-f="address" value="${esc(s.address)}">
+      ${s.error ? `<div class="msg">${esc(s.error)}</div>` : ''}
+    </div>`).join('');
+  updateSummary();
+  $('#btnCalc').hidden = !stops.length;
+}
+
+$('#preview').addEventListener('input', e => {
+  const { i, f } = e.target.dataset;
+  if (i === undefined) return;
+  stops[i][f] = f === 'amount' ? (parseFloat(e.target.value) || 0) : e.target.value;
+  updateSummary();
+});
+
+$('#btnRead').addEventListener('click', () => {
+  stops = parseMessages($('#msgs').value);
+  $('#result').innerHTML = '';
+  if (!stops.length) { setStatus('No encontré pedidos. Revisa que cada mensaje termine con el cobro, por ejemplo $170.', true); renderPreview(); return; }
+  setStatus('Revisa que todo esté bien. Puedes corregir direcciones o cobros antes de calcular.');
+  renderPreview();
+});
+
+// ---------- Google ----------
+function loadMaps(key) {
+  return new Promise((ok, fail) => {
+    if (window.google && google.maps && google.maps.importLibrary) return google.maps.importLibrary('geocoding').then(ok, fail);
+    window.gm_authFailure = () => setStatus('Google rechazó la API key. Revisa que sea correcta y que las 3 APIs estén habilitadas.', true);
+    const s = document.createElement('script');
+    s.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&loading=async&v=weekly`;
+    s.onload = () => google.maps.importLibrary('geocoding').then(ok, fail);
+    s.onerror = () => fail(new Error('No se pudo cargar Google Maps. ¿Tienes internet?'));
+    document.head.appendChild(s);
+  });
+}
+
+function getPos() {
+  return new Promise((ok, fail) => {
+    if (!navigator.geolocation) return fail(new Error('Este navegador no tiene geolocalización.'));
+    navigator.geolocation.getCurrentPosition(
+      p => ok({ lat: p.coords.latitude, lng: p.coords.longitude }),
+      e => fail(new Error(e.code === 1
+        ? 'No tengo permiso de ubicación. En el iPhone: Ajustes > Privacidad y seguridad > Localización > Safari (o la app) > Mientras se usa.'
+        : 'No pude obtener tu ubicación. Intenta de nuevo.')),
+      { enableHighAccuracy: true, timeout: 20000, maximumAge: 30000 });
+  });
+}
+
+function geocode(geocoder, address, city, bounds) {
+  return new Promise(res => {
+    geocoder.geocode({ address: `${address}, ${city}`, region: 'mx', bounds }, (r, status) => {
+      if (status === 'OK' && r && r[0]) {
+        const g = r[0];
+        res({ ok: true, lat: g.geometry.location.lat(), lng: g.geometry.location.lng(), formatted: g.formatted_address,
+              approx: g.geometry.location_type === 'APPROXIMATE' || !!g.partial_match });
+      } else res({ ok: false, status });
+    });
+  });
+}
+
+const rad = d => d * Math.PI / 180;
+function km(a, b) {
+  const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
+  const h = Math.sin(dLat/2)**2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng/2)**2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+
+async function computeRoute(key, origin, list) {
+  // El destino es la parada más lejana; las demás se reordenan para minimizar tiempo.
+  let di = 0;
+  list.forEach((s, i) => { if (km(origin, s) > km(origin, list[di])) di = i; });
+  const dest = list[di];
+  const mids = list.filter((_, i) => i !== di);
+  const pt = p => ({ location: { latLng: { latitude: p.lat, longitude: p.lng } } });
+  const body = { origin: pt(origin), destination: pt(dest), travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE', languageCode: 'es-MX' };
+  if (mids.length) body.intermediates = mids.map(pt);
+  if (mids.length > 1) body.optimizeWaypointOrder = true;
+  const res = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': key,
+      'X-Goog-FieldMask': 'routes.optimizedIntermediateWaypointIndex,routes.legs.duration,routes.legs.distanceMeters,routes.duration,routes.distanceMeters'
+    },
+    body: JSON.stringify(body)
+  });
+  const data = await res.json();
+  if (!res.ok || !data.routes || !data.routes[0]) {
+    throw new Error((data.error && data.error.message) || 'Google no devolvió una ruta.');
+  }
+  const r = data.routes[0];
+  const order = r.optimizedIntermediateWaypointIndex || mids.map((_, i) => i);
+  const ordered = [...order.map(i => mids[i]), dest];
+  const legs = r.legs.map(l => ({ sec: parseInt(l.duration) || 0, m: l.distanceMeters || 0 }));
+  return { ordered, legs };
+}
+
+function gmapsUrl(origin, list) {
+  const dest = list[list.length - 1];
+  const p = new URLSearchParams({ api: '1', destination: `${dest.lat},${dest.lng}`, travelmode: 'driving' });
+  if (origin) p.set('origin', `${origin.lat},${origin.lng}`);
+  if (list.length > 1) p.set('waypoints', list.slice(0, -1).map(s => `${s.lat},${s.lng}`).join('|'));
+  return 'https://www.google.com/maps/dir/?' + p.toString();
+}
+
+function routeLinks(origin, ordered) {
+  const out = []; let o = origin;
+  for (let i = 0; i < ordered.length; i += 10) {
+    const chunk = ordered.slice(i, i + 10);
+    out.push({ from: i + 1, to: i + chunk.length, url: gmapsUrl(o, chunk) });
+    o = chunk[chunk.length - 1];
+  }
+  return out;
+}
+
+function renderResult(origin, ordered, legs) {
+  const service = (+store.get('rr_service', '3') || 0) * 60000;
+  let t = Date.now(), totalSec = 0, totalM = 0, cobro = 0;
+  const cards = ordered.map((s, i) => {
+    const leg = legs[i] || { sec: 0, m: 0 };
+    t += leg.sec * 1000; totalSec += leg.sec; totalM += leg.m; cobro += +s.amount || 0;
+    const eta = t; t += service;
+    return `
+    <div class="card" id="stop${i}">
+      <div class="stop">
+        <div class="num">${i + 1}</div>
+        <div>
+          <div class="row"><b>${esc(s.name || '(sin nombre)')}</b><span class="money">${money(s.amount)}</span></div>
+          <div class="muted">${esc(s.product)}</div>
+          <div>${esc(s.address)}</div>
+          ${s.approx ? `<div class="warn">⚠️ Ubicación aproximada: Google entendió "${esc(s.formatted)}". Confírmala.</div>` : ''}
+          <div class="eta">Llegada ~ ${timeFmt(eta)} · ${dur(leg.sec)} · ${(leg.m / 1000).toFixed(1)} km desde la parada anterior</div>
+          <a class="btn small" target="_blank" rel="noopener" href="${gmapsUrl(null, [s])}">Google Maps</a><a class="btn small sec" href="https://maps.apple.com/?daddr=${s.lat},${s.lng}&dirflg=d">Apple Maps</a>
+          <label class="done-row"><input type="checkbox" data-done="${i}"> Entregado</label>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+  const links = routeLinks(origin, ordered).map((l, idx, arr) =>
+    `<a class="btn" target="_blank" rel="noopener" href="${l.url}">🗺️ Abrir ruta en Google Maps${arr.length > 1 ? ` (paradas ${l.from}–${l.to})` : ''}</a>`).join('');
+  $('#result').innerHTML = `
+    <div class="summary">${ordered.length} paradas · ${dur(totalSec)} manejando · ${(totalM / 1000).toFixed(1)} km<br>Terminas ~ ${timeFmt(t - service)} · Cobro total ${money(cobro)}</div>
+    ${links}${cards}`;
+  $('#result').scrollIntoView({ behavior: 'smooth' });
+}
+
+$('#result').addEventListener('change', e => {
+  if (e.target.dataset.done !== undefined) $('#stop' + e.target.dataset.done).classList.toggle('done', e.target.checked);
+});
+
+async function calculate() {
+  const key = store.get('rr_key').trim();
+  if (!key) { $('#settings').open = true; setStatus('Primero pega tu API key de Google en Ajustes.', true); return; }
+  if (!stops.length) return;
+  if (stops.some(s => !s.address.trim())) { setStatus('Hay pedidos sin dirección. Complétalos.', true); return; }
+  if (stops.length > 26) { setStatus('Son demasiadas paradas para una sola ruta (máximo 26).', true); return; }
+  const btn = $('#btnCalc'); btn.disabled = true; $('#result').innerHTML = '';
+  try {
+    setStatus('Obteniendo tu ubicación…');
+    const origin = await getPos();
+    setStatus('Cargando Google Maps…');
+    await loadMaps(key);
+    setStatus('Ubicando direcciones…');
+    const geocoder = new google.maps.Geocoder();
+    const d = 0.5;
+    const bounds = new google.maps.LatLngBounds({ lat: origin.lat - d, lng: origin.lng - d }, { lat: origin.lat + d, lng: origin.lng + d });
+    const city = store.get('rr_city', 'Nuevo León, México');
+    const results = await Promise.all(stops.map(s => geocode(geocoder, s.address, city, bounds)));
+    let bad = 0;
+    stops.forEach((s, i) => {
+      const r = results[i];
+      if (r.ok) { Object.assign(s, { lat: r.lat, lng: r.lng, formatted: r.formatted, approx: r.approx, error: '' }); }
+      else { s.error = `No encontré esta dirección (${r.status}). Corrígela y vuelve a calcular.`; bad++; }
+    });
+    if (bad) { renderPreview(); setStatus(`${bad} dirección(es) sin ubicar. Corrígelas arriba.`, true); return; }
+    renderPreview();
+    setStatus('Calculando la mejor ruta con tráfico…');
+    const { ordered, legs } = await computeRoute(key, origin, stops);
+    setStatus('');
+    renderResult(origin, ordered, legs);
+  } catch (e) {
+    setStatus(e.message || String(e), true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+$('#btnCalc').addEventListener('click', calculate);
+
+// ---------- Ajustes ----------
+$('#key').value = store.get('rr_key');
+$('#city').value = store.get('rr_city', 'Nuevo León, México');
+$('#service').value = store.get('rr_service', '3');
+$('#key').addEventListener('input', e => store.set('rr_key', e.target.value.trim()));
+$('#city').addEventListener('input', e => store.set('rr_city', e.target.value.trim()));
+$('#service').addEventListener('input', e => store.set('rr_service', e.target.value));
+if (!store.get('rr_key')) $('#settings').open = true;
+</script>
+</body>
+</html>
