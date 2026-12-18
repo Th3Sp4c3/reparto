@@ -44,6 +44,7 @@ summary{color:var(--mut);cursor:pointer;font-size:14px}
 .hint{font-size:13px;color:var(--mut);margin-top:6px}
 .done-row{display:flex;align-items:center;gap:6px;margin-top:8px;font-size:14px;color:var(--mut)}
 .done-row input{width:auto}
+.foot{font-size:12px;color:var(--mut);margin-top:22px;text-align:center}
 </style>
 </head>
 <body>
@@ -66,14 +67,14 @@ $170"></textarea>
 
   <details id="settings">
     <summary>⚙️ Ajustes</summary>
-    <label for="key">API key de Google Maps</label>
-    <input id="key" type="password" autocomplete="off" placeholder="AIza...">
     <label for="city">Ciudad / zona (se agrega a cada dirección)</label>
     <input id="city" type="text">
     <label for="service">Minutos que te tomas en cada entrega</label>
     <input id="service" type="number" inputmode="numeric" min="0">
-    <p class="hint">La key se guarda solo en este teléfono. Debe tener habilitadas: Maps JavaScript API, Geocoding API y Routes API.</p>
+    <p class="hint">Si Google Maps o el mapa se equivocan de ciudad, escribe aquí la zona correcta, por ejemplo "Apodaca, Nuevo León, México".</p>
   </details>
+
+  <p class="foot">Direcciones y ruta: © colaboradores de OpenStreetMap (Nominatim y OSRM). Tiempos sin tráfico en vivo.</p>
 </main>
 
 <script>
@@ -83,9 +84,12 @@ const store = {
   get: (k, d = '') => { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
   set: (k, v) => { try { localStorage.setItem(k, v); } catch {} }
 };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 const money = n => new Intl.NumberFormat('es-MX', {style:'currency', currency:'MXN', maximumFractionDigits:0}).format(n || 0);
 const timeFmt = t => new Date(t).toLocaleTimeString('es-MX', {hour:'2-digit', minute:'2-digit'});
-const dur = sec => { const m = Math.round(sec / 60); return m >= 60 ? `${Math.floor(m/60)} h ${m%60} min` : `${m} min`; };
+const dur = sec => { const m = Math.max(1, Math.round(sec / 60)); return m >= 60 ? `${Math.floor(m/60)} h ${m%60} min` : `${m} min`; };
+const city = () => store.get('rr_city', 'Nuevo León, México');
+const fullAddr = s => `${s.address}, ${city()}`;
 
 // PARSER-START
 const COBRO = /^(?:cobro:?\s*)?\$\s*([\d.,]+)/i;
@@ -151,19 +155,7 @@ $('#btnRead').addEventListener('click', () => {
   renderPreview();
 });
 
-// ---------- Google ----------
-function loadMaps(key) {
-  return new Promise((ok, fail) => {
-    if (window.google && google.maps && google.maps.importLibrary) return google.maps.importLibrary('geocoding').then(ok, fail);
-    window.gm_authFailure = () => setStatus('Google rechazó la API key. Revisa que sea correcta y que las 3 APIs estén habilitadas.', true);
-    const s = document.createElement('script');
-    s.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&loading=async&v=weekly`;
-    s.onload = () => google.maps.importLibrary('geocoding').then(ok, fail);
-    s.onerror = () => fail(new Error('No se pudo cargar Google Maps. ¿Tienes internet?'));
-    document.head.appendChild(s);
-  });
-}
-
+// ---------- Ubicación ----------
 function getPos() {
   return new Promise((ok, fail) => {
     if (!navigator.geolocation) return fail(new Error('Este navegador no tiene geolocalización.'));
@@ -176,69 +168,77 @@ function getPos() {
   });
 }
 
-function geocode(geocoder, address, city, bounds) {
-  return new Promise(res => {
-    geocoder.geocode({ address: `${address}, ${city}`, region: 'mx', bounds }, (r, status) => {
-      if (status === 'OK' && r && r[0]) {
-        const g = r[0];
-        res({ ok: true, lat: g.geometry.location.lat(), lng: g.geometry.location.lng(), formatted: g.formatted_address,
-              approx: g.geometry.location_type === 'APPROXIMATE' || !!g.partial_match });
-      } else res({ ok: false, status });
-    });
+// ---------- OpenStreetMap: direcciones (Nominatim) ----------
+async function nominatim(q, origin) {
+  const d = 0.5;
+  const p = new URLSearchParams({
+    q, format: 'jsonv2', limit: '1', addressdetails: '1', countrycodes: 'mx',
+    viewbox: `${origin.lng - d},${origin.lat + d},${origin.lng + d},${origin.lat - d}`, bounded: '0'
   });
+  const r = await fetch('https://nominatim.openstreetmap.org/search?' + p);
+  if (!r.ok) throw new Error(`El servicio de direcciones no respondió (${r.status}). Intenta en un minuto.`);
+  return r.json();
 }
 
-const rad = d => d * Math.PI / 180;
-function km(a, b) {
-  const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
-  const h = Math.sin(dLat/2)**2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng/2)**2;
-  return 12742 * Math.asin(Math.sqrt(h));
+function addressVariants(address) {
+  const c = city();
+  const parts = address.split(/[.,]/).map(x => x.trim()).filter(Boolean);
+  const street = (parts[0] || address).replace(/#\s*\w+/g, '').replace(/\s+/g, ' ').trim();
+  const colony = parts.slice(1).join(' ').trim();
+  const list = [
+    [`${address}, ${c}`, false],
+    [`${street} ${colony}, ${c}`, true],
+    [`${street}, ${c}`, true],
+    [colony ? `${colony}, ${c}` : '', true]
+  ];
+  const seen = new Set();
+  return list.filter(([q]) => q && !seen.has(q) && seen.add(q));
 }
 
-async function computeRoute(key, origin, list) {
-  // El destino es la parada más lejana; las demás se reordenan para minimizar tiempo.
-  let di = 0;
-  list.forEach((s, i) => { if (km(origin, s) > km(origin, list[di])) di = i; });
-  const dest = list[di];
-  const mids = list.filter((_, i) => i !== di);
-  const pt = p => ({ location: { latLng: { latitude: p.lat, longitude: p.lng } } });
-  const body = { origin: pt(origin), destination: pt(dest), travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE', languageCode: 'es-MX' };
-  if (mids.length) body.intermediates = mids.map(pt);
-  if (mids.length > 1) body.optimizeWaypointOrder = true;
-  const res = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Goog-Api-Key': key,
-      'X-Goog-FieldMask': 'routes.optimizedIntermediateWaypointIndex,routes.legs.duration,routes.legs.distanceMeters,routes.duration,routes.distanceMeters'
-    },
-    body: JSON.stringify(body)
-  });
-  const data = await res.json();
-  if (!res.ok || !data.routes || !data.routes[0]) {
-    throw new Error((data.error && data.error.message) || 'Google no devolvió una ruta.');
+async function geocode(address, origin) {
+  const variants = addressVariants(address);
+  for (let i = 0; i < variants.length; i++) {
+    const [q, loose] = variants[i];
+    const res = await nominatim(q, origin);
+    await sleep(1100); // Nominatim pide máximo 1 consulta por segundo
+    if (res && res[0]) {
+      const r = res[0];
+      const hasNumber = !!(r.address && r.address.house_number);
+      return { ok: true, lat: parseFloat(r.lat), lng: parseFloat(r.lon), formatted: r.display_name, approx: loose || !hasNumber };
+    }
   }
-  const r = data.routes[0];
-  const order = r.optimizedIntermediateWaypointIndex || mids.map((_, i) => i);
-  const ordered = [...order.map(i => mids[i]), dest];
-  const legs = r.legs.map(l => ({ sec: parseInt(l.duration) || 0, m: l.distanceMeters || 0 }));
+  return { ok: false };
+}
+
+// ---------- OpenStreetMap: ruta (OSRM) ----------
+async function computeRoute(origin, list) {
+  const coords = [origin, ...list].map(p => `${p.lng},${p.lat}`).join(';');
+  const url = `https://router.project-osrm.org/trip/v1/driving/${coords}?source=first&destination=any&roundtrip=false&overview=false&steps=false`;
+  const res = await fetch(url);
+  let data;
+  try { data = await res.json(); } catch { throw new Error('El servicio de rutas no respondió. Intenta de nuevo en un minuto.'); }
+  if (data.code !== 'Ok' || !data.trips || !data.trips[0]) throw new Error('No pude calcular la ruta (' + (data.code || res.status) + ').');
+  const ordered = list.map((s, i) => ({ s, idx: data.waypoints[i + 1].waypoint_index }))
+    .sort((a, b) => a.idx - b.idx).map(x => x.s);
+  const legs = data.trips[0].legs.map(l => ({ sec: l.duration, m: l.distance }));
   return { ordered, legs };
 }
 
+// ---------- Links de navegación (usan el texto de la dirección) ----------
 function gmapsUrl(origin, list) {
   const dest = list[list.length - 1];
-  const p = new URLSearchParams({ api: '1', destination: `${dest.lat},${dest.lng}`, travelmode: 'driving' });
-  if (origin) p.set('origin', `${origin.lat},${origin.lng}`);
-  if (list.length > 1) p.set('waypoints', list.slice(0, -1).map(s => `${s.lat},${s.lng}`).join('|'));
+  const p = new URLSearchParams({ api: '1', destination: fullAddr(dest), travelmode: 'driving' });
+  if (origin) p.set('origin', origin);
+  if (list.length > 1) p.set('waypoints', list.slice(0, -1).map(fullAddr).join('|'));
   return 'https://www.google.com/maps/dir/?' + p.toString();
 }
 
 function routeLinks(origin, ordered) {
-  const out = []; let o = origin;
+  const out = []; let o = `${origin.lat},${origin.lng}`;
   for (let i = 0; i < ordered.length; i += 10) {
     const chunk = ordered.slice(i, i + 10);
     out.push({ from: i + 1, to: i + chunk.length, url: gmapsUrl(o, chunk) });
-    o = chunk[chunk.length - 1];
+    o = fullAddr(chunk[chunk.length - 1]);
   }
   return out;
 }
@@ -258,9 +258,9 @@ function renderResult(origin, ordered, legs) {
           <div class="row"><b>${esc(s.name || '(sin nombre)')}</b><span class="money">${money(s.amount)}</span></div>
           <div class="muted">${esc(s.product)}</div>
           <div>${esc(s.address)}</div>
-          ${s.approx ? `<div class="warn">⚠️ Ubicación aproximada: Google entendió "${esc(s.formatted)}". Confírmala.</div>` : ''}
+          ${s.approx ? `<div class="warn">⚠️ Ubicación aproximada (el mapa la encontró a nivel de calle o colonia). Confirma la dirección al llegar.</div>` : ''}
           <div class="eta">Llegada ~ ${timeFmt(eta)} · ${dur(leg.sec)} · ${(leg.m / 1000).toFixed(1)} km desde la parada anterior</div>
-          <a class="btn small" target="_blank" rel="noopener" href="${gmapsUrl(null, [s])}">Google Maps</a><a class="btn small sec" href="https://maps.apple.com/?daddr=${s.lat},${s.lng}&dirflg=d">Apple Maps</a>
+          <a class="btn small" target="_blank" rel="noopener" href="${gmapsUrl(null, [s])}">Google Maps</a><a class="btn small sec" href="https://maps.apple.com/?daddr=${encodeURIComponent(fullAddr(s))}&dirflg=d">Apple Maps</a>
           <label class="done-row"><input type="checkbox" data-done="${i}"> Entregado</label>
         </div>
       </div>
@@ -279,33 +279,24 @@ $('#result').addEventListener('change', e => {
 });
 
 async function calculate() {
-  const key = store.get('rr_key').trim();
-  if (!key) { $('#settings').open = true; setStatus('Primero pega tu API key de Google en Ajustes.', true); return; }
   if (!stops.length) return;
   if (stops.some(s => !s.address.trim())) { setStatus('Hay pedidos sin dirección. Complétalos.', true); return; }
-  if (stops.length > 26) { setStatus('Son demasiadas paradas para una sola ruta (máximo 26).', true); return; }
   const btn = $('#btnCalc'); btn.disabled = true; $('#result').innerHTML = '';
   try {
     setStatus('Obteniendo tu ubicación…');
     const origin = await getPos();
-    setStatus('Cargando Google Maps…');
-    await loadMaps(key);
-    setStatus('Ubicando direcciones…');
-    const geocoder = new google.maps.Geocoder();
-    const d = 0.5;
-    const bounds = new google.maps.LatLngBounds({ lat: origin.lat - d, lng: origin.lng - d }, { lat: origin.lat + d, lng: origin.lng + d });
-    const city = store.get('rr_city', 'Nuevo León, México');
-    const results = await Promise.all(stops.map(s => geocode(geocoder, s.address, city, bounds)));
     let bad = 0;
-    stops.forEach((s, i) => {
-      const r = results[i];
-      if (r.ok) { Object.assign(s, { lat: r.lat, lng: r.lng, formatted: r.formatted, approx: r.approx, error: '' }); }
-      else { s.error = `No encontré esta dirección (${r.status}). Corrígela y vuelve a calcular.`; bad++; }
-    });
+    for (let i = 0; i < stops.length; i++) {
+      const s = stops[i];
+      setStatus(`Ubicando direcciones… ${i + 1} de ${stops.length}`);
+      const r = await geocode(s.address, origin);
+      if (r.ok) Object.assign(s, { lat: r.lat, lng: r.lng, formatted: r.formatted, approx: r.approx, error: '' });
+      else { s.error = 'No encontré esta dirección. Prueba escribiéndola más simple (calle, colonia) y vuelve a calcular.'; bad++; }
+    }
     if (bad) { renderPreview(); setStatus(`${bad} dirección(es) sin ubicar. Corrígelas arriba.`, true); return; }
     renderPreview();
-    setStatus('Calculando la mejor ruta con tráfico…');
-    const { ordered, legs } = await computeRoute(key, origin, stops);
+    setStatus('Calculando la mejor ruta…');
+    const { ordered, legs } = await computeRoute(origin, stops);
     setStatus('');
     renderResult(origin, ordered, legs);
   } catch (e) {
@@ -317,13 +308,10 @@ async function calculate() {
 $('#btnCalc').addEventListener('click', calculate);
 
 // ---------- Ajustes ----------
-$('#key').value = store.get('rr_key');
 $('#city').value = store.get('rr_city', 'Nuevo León, México');
 $('#service').value = store.get('rr_service', '3');
-$('#key').addEventListener('input', e => store.set('rr_key', e.target.value.trim()));
 $('#city').addEventListener('input', e => store.set('rr_city', e.target.value.trim()));
 $('#service').addEventListener('input', e => store.set('rr_service', e.target.value));
-if (!store.get('rr_key')) $('#settings').open = true;
 </script>
 </body>
 </html>
